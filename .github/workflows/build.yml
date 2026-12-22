@@ -44,16 +44,7 @@ jobs:
         if: matrix.name == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libpcap-dev
-
-      - name: SDK Npcap (Windows)
-        if: matrix.name == 'windows'
-        shell: pwsh
-        run: |
-          Invoke-WebRequest https://npcap.com/dist/npcap-sdk-1.15.zip -OutFile npcap-sdk.zip
-          Expand-Archive npcap-sdk.zip -DestinationPath npcap-sdk
-          "LIB=$env:GITHUB_WORKSPACE\npcap-sdk\Lib\x64" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "LIBPCAP_LIBDIR=$env:GITHUB_WORKSPACE\npcap-sdk\Lib\x64" | Out-File -FilePath $env:GITHUB_ENV -Append
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 
       - uses: actions/setup-node@v4
         with:
@@ -76,13 +67,15 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          B=$(ls -d src-tauri/target/*/release/bundle src-tauri/target/release/bundle 2>/dev/null | head -1)
+          B=$( (ls -d src-tauri/target/*/release/bundle src-tauri/target/release/bundle 2>/dev/null || true) | head -1)
           R=$(dirname "$B")
           case "${{ matrix.name }}" in
             windows)
-              cp "$B"/msi/*.msi dist/ ; cp "$B"/nsis/*.exe dist/
+              cp "$B"/nsis/*.exe dist/
               mkdir portable && cp "$R/lanpulse.exe" portable/LanPulse.exe
-              printf 'LanPulse portable.\r\nNecessite Npcap (https://npcap.com) pour la vue par application.\r\nLancer LanPulse.exe (administrateur pour la capture).\r\n' > portable/LISEZMOI.txt
+              cp src-tauri/binaries/lanpulse-agent-*.exe portable/lanpulse-agent.exe
+              cp src-tauri/binaries/windivert/* portable/
+              printf 'LanPulse portable.\r\nLancer LanPulse.exe, puis Reglages > Activer le service (autorisation administrateur).\r\n' > portable/LISEZMOI.txt
               (cd portable && 7z a -tzip ../dist/LanPulse_portable_windows_x64.zip .) ;;
             macos-*)
               cp "$B"/dmg/*.dmg dist/

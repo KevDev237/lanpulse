@@ -1,19 +1,12 @@
-//! Capture des paquets sur l'interface par défaut et attribution du trafic
-//! aux processus (couches 3 et 4 : IPv4/IPv6, TCP/UDP).
-//!
-//! Principe : chaque paquet capturé est décodé jusqu'aux ports TCP/UDP. Le
-//! port local est ensuite rapproché de la table des sockets du système
-//! (netstat2) pour retrouver le PID propriétaire. Les octets sont cumulés
-//! par PID et par protocole, puis relevés chaque seconde par le moniteur.
-//!
-//! La capture exige des droits élevés (root/sudo, ou capacité CAP_NET_RAW
-//! sous Linux, groupe access_bpf sous macOS, Npcap sous Windows). Sans ces
-//! droits, l'application continue de fonctionner avec les totaux par
-//! interface ; seule la vue par application est indisponible.
+//! FR — Consommation par processus, sans bibliothèque à installer. Sur macOS, `nettop` la
+//!      fournit sans droits ; sur Windows et Linux, l'agent système la remet à chaque échange.
+//! EN — Per-process usage, with no library to install. On macOS, `nettop` provides it with
+//!      no rights; on Windows and Linux, the system agent hands it over at each exchange.
 
+use lanpulse_core::protocol::UsageBatch;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use crate::db::Bytes;
 
@@ -24,445 +17,214 @@ pub struct CaptureStatus {
     pub interface: Option<String>,
 }
 
+/// FR — Trafic d'un processus depuis le dernier relevé ; `local` en est la part échangée
+///      avec le réseau local.
+/// EN — Traffic of one process since the last reading; `local` is the part exchanged with
+///      the local network.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessDelta {
+    pub name: String,
+    pub bytes: Bytes,
+    pub local: Bytes,
+}
+
 #[derive(Default)]
 pub struct CaptureShared {
-    /// Octets par nom d'application depuis le dernier relevé.
-    pub per_app: Mutex<HashMap<String, Bytes>>,
-    pub per_proto: Mutex<HashMap<String, Bytes>>,
+    per_process: Mutex<HashMap<u32, ProcessDelta>>,
+    per_proto: Mutex<HashMap<String, Bytes>>,
     pub status: Mutex<CaptureStatus>,
 }
 
 impl CaptureShared {
-    pub fn drain(&self) -> (HashMap<String, Bytes>, HashMap<String, Bytes>) {
-        let a = std::mem::take(&mut *self.per_app.lock().unwrap());
-        let b = std::mem::take(&mut *self.per_proto.lock().unwrap());
-        (a, b)
+    /// FR — Remet les mesures accumulées et repart de zéro.
+    /// EN — Hands over the accumulated measurements and starts again from zero.
+    pub fn drain(&self) -> (HashMap<u32, ProcessDelta>, HashMap<String, Bytes>) {
+        let processes = std::mem::take(&mut *self.per_process.lock().unwrap());
+        let protocols = std::mem::take(&mut *self.per_proto.lock().unwrap());
+        (processes, protocols)
     }
-    fn set_status(&self, active: bool, message: impl Into<String>, iface: Option<String>) {
-        *self.status.lock().unwrap() = CaptureStatus {
-            active,
-            message: message.into(),
-            interface: iface,
+
+    fn add_process(&self, pid: u32, name: &str, bytes: Bytes, local: Bytes) {
+        let mut processes = self.per_process.lock().unwrap();
+        let entry = processes.entry(pid).or_default();
+        if entry.name.is_empty() {
+            entry.name = name.to_string();
+        }
+        entry.bytes.add(bytes);
+        entry.local.add(local);
+    }
+
+    /// FR — Ajoute la part locale d'un processus déjà compté (lignes de connexion de `nettop`).
+    /// EN — Adds the local part of an already counted process (`nettop` connection lines).
+    #[cfg(target_os = "macos")]
+    fn add_local(&self, pid: u32, local: Bytes) {
+        if let Some(entry) = self.per_process.lock().unwrap().get_mut(&pid) {
+            entry.local.add(local);
+        }
+    }
+
+    fn add_protocol(&self, name: &str, bytes: Bytes) {
+        self.per_proto.lock().unwrap().entry(name.to_string()).or_default().add(bytes);
+    }
+
+    /// FR — Publie l'état de la mesure.
+    /// EN — Publishes the measurement state.
+    pub fn set_status(&self, active: bool, message: impl Into<String>) {
+        let message = message.into();
+        let mut status = self.status.lock().unwrap();
+        // Appelé à chaque échange avec l'agent : l'interface n'est relue que si l'état change.
+        if status.active != active || status.message != message || status.interface.is_none() {
+            let interface = netdev::get_default_interface().ok().map(|i| i.name);
+            *status = CaptureStatus { active, message, interface };
+        }
+    }
+
+    /// FR — Oublie l'interface affichée après un changement de réseau.
+    /// EN — Forgets the displayed interface after a network change.
+    pub fn refresh_interface(&self) {
+        let mut status = self.status.lock().unwrap();
+        status.interface = netdev::get_default_interface().ok().map(|i| i.name);
+    }
+
+    /// FR — Intègre un lot remis par l'agent système.
+    /// EN — Integrates a batch handed over by the system agent.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn ingest(&self, batch: UsageBatch) {
+        for process in batch.processes {
+            let local = Bytes { rx: process.local_rx, tx: process.local_tx };
+            self.add_process(process.pid, &process.name, Bytes { rx: process.rx, tx: process.tx }, local);
+        }
+        for protocol in batch.protocols {
+            self.add_protocol(&protocol.name, Bytes { rx: protocol.rx, tx: protocol.tx });
+        }
+        self.set_status(batch.capture_active, batch.capture_message);
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod nettop_source {
+    use super::CaptureShared;
+    use crate::db::Bytes;
+    use lanpulse_core::nettop::{parse_line, DeltaFilter, NettopLine, NETTOP_ARGS};
+    use std::fs::File;
+    use std::io::{BufRead, BufReader};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// FR — Ouvre un pseudo-terminal brut. Dans un tube, `nettop` retient sa sortie jusqu'à
+    ///      remplir son tampon ; sur un terminal, il livre chaque ligne aussitôt.
+    /// EN — Opens a raw pseudo-terminal. In a pipe, `nettop` holds its output until its buffer
+    ///      fills; on a terminal, it delivers each line at once.
+    fn open_raw_pty() -> Result<(File, OwnedFd), String> {
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: les descripteurs de sortie sont valides ; les paramètres optionnels sont nuls.
+        let status = unsafe {
+            libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
         };
-    }
-}
-
-/// Libellé du trafic dont le processus n'a pas pu être identifié.
-pub const UNKNOWN_APP: &str = "Système / non identifié";
-
-#[derive(Debug)]
-struct Decoded {
-    proto: u8,
-    src: std::net::IpAddr,
-    dst: std::net::IpAddr,
-    sport: u16,
-    dport: u16,
-}
-
-fn decode_ip(b: &[u8]) -> Option<Decoded> {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    let version = b.first()? >> 4;
-    let (proto, src, dst, l4) = match version {
-        4 => {
-            if b.len() < 20 {
-                return None;
-            }
-            let ihl = ((b[0] & 0x0f) as usize) * 4;
-            let src = IpAddr::V4(Ipv4Addr::new(b[12], b[13], b[14], b[15]));
-            let dst = IpAddr::V4(Ipv4Addr::new(b[16], b[17], b[18], b[19]));
-            (b[9], src, dst, b.get(ihl..).unwrap_or(&[]))
+        if status != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
         }
-        6 => {
-            if b.len() < 40 {
-                return None;
-            }
-            let mut s = [0u8; 16];
-            let mut d = [0u8; 16];
-            s.copy_from_slice(&b[8..24]);
-            d.copy_from_slice(&b[24..40]);
-            (b[6], IpAddr::V6(Ipv6Addr::from(s)), IpAddr::V6(Ipv6Addr::from(d)), &b[40..])
+        // Sans FD_CLOEXEC, nettop hériterait du maître : le terminal ne se fermerait jamais.
+        // SAFETY: les deux descripteurs viennent d'être ouverts par openpty.
+        unsafe {
+            libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
         }
-        _ => return None,
-    };
-    let (sport, dport) = if (proto == 6 || proto == 17) && l4.len() >= 4 {
-        (
-            u16::from_be_bytes([l4[0], l4[1]]),
-            u16::from_be_bytes([l4[2], l4[3]]),
-        )
-    } else {
-        (0, 0)
-    };
-    Some(Decoded { proto, src, dst, sport, dport })
-}
-
-/// Retire l'en-tête de couche 2 selon le type de lien pcap.
-fn strip_link(linktype: i32, data: &[u8]) -> Option<&[u8]> {
-    match linktype {
-        1 => {
-            // Ethernet, avec prise en charge d'une étiquette VLAN 802.1Q
-            let mut off = 12;
-            let mut et = u16::from_be_bytes([*data.get(off)?, *data.get(off + 1)?]);
-            if et == 0x8100 {
-                off += 4;
-                et = u16::from_be_bytes([*data.get(off)?, *data.get(off + 1)?]);
-            }
-            if et == 0x0800 || et == 0x86DD {
-                data.get(off + 2..)
-            } else {
-                None
+        // SAFETY: openpty vient de créer ces descripteurs, dont on prend l'unique propriété.
+        let (master, slave) = unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        // SAFETY: `settings` est initialisé par tcgetattr avant d'être modifié.
+        unsafe {
+            use std::os::fd::AsRawFd;
+            let mut settings: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(slave.as_raw_fd(), &mut settings) == 0 {
+                libc::cfmakeraw(&mut settings);
+                libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &settings);
             }
         }
-        0 | 108 => data.get(4..), // BSD loopback / utun (macOS)
-        12 | 14 | 101 | 228 | 229 => Some(data), // IP brut
-        113 => data.get(16..),    // Linux cooked v1
-        276 => data.get(20..),    // Linux cooked v2
-        _ => None,
+        Ok((master, slave))
     }
-}
 
-fn proto_name(p: u8) -> &'static str {
-    match p {
-        6 => "TCP",
-        17 => "UDP",
-        1 | 58 => "ICMP",
-        _ => "Autre",
-    }
-}
-
-#[cfg(feature = "capture")]
-struct SockEntry {
-    key: (u8, u16),
-    remote: Option<(std::net::IpAddr, u16)>,
-    pid: u32,
-}
-
-#[cfg(feature = "capture")]
-fn socket_table() -> Vec<SockEntry> {
-    use netstat2::*;
-    let mut out = Vec::new();
-    let af = AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6;
-    let pf = ProtocolFlags::TCP | ProtocolFlags::UDP;
-    if let Ok(socks) = get_sockets_info(af, pf) {
-        for s in socks {
-            let Some(pid) = s.associated_pids.first().copied() else { continue };
-            match s.protocol_socket_info {
-                ProtocolSocketInfo::Tcp(t) => {
-                    let remote = (t.remote_port != 0 && !t.remote_addr.is_unspecified())
-                        .then_some((t.remote_addr, t.remote_port));
-                    out.push(SockEntry { key: (6, t.local_port), remote, pid });
+    /// FR — Fait du pseudo-terminal le terminal de contrôle de `nettop` : si l'application
+    ///      disparaît, même tuée brutalement, le système envoie SIGHUP et `nettop` s'arrête.
+    /// EN — Makes the pseudo-terminal the controlling terminal of `nettop`: if the application
+    ///      disappears, even when killed abruptly, the system sends SIGHUP and `nettop` stops.
+    fn attach_to_terminal(command: &mut Command) {
+        // SAFETY: n'appelle que setsid et ioctl, autorisés entre fork et exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(libc::STDOUT_FILENO, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
                 }
-                ProtocolSocketInfo::Udp(u) => {
-                    out.push(SockEntry { key: (17, u.local_port), remote: None, pid });
+                Ok(())
+            });
+        }
+    }
+
+    fn read_samples(shared: &CaptureShared) -> Result<(), String> {
+        let (master, slave) = open_raw_pty()?;
+        let mut command = Command::new("/usr/bin/nettop");
+        // Entrée : un tube ouvert où rien n'est jamais écrit. Avec `/dev/null`, nettop relit sans
+        // cesse une fin de fichier et occupe plus d'un cœur (mesuré : 137 % contre 0,3 %).
+        command.args(NETTOP_ARGS).stdin(Stdio::piped()).stdout(Stdio::from(slave)).stderr(Stdio::null());
+        attach_to_terminal(&mut command);
+        let mut child = command.spawn().map_err(|e| e.to_string())?;
+        let _silent_input = child.stdin.take();
+        shared.set_status(true, "Mesure active");
+        let mut filter = DeltaFilter::default();
+        // Les lignes de connexion suivent celle de leur processus.
+        let mut current_pid = None;
+        // À la fermeture de l'application, le terminal disparaît et SIGHUP arrête nettop.
+        for line in BufReader::new(master).lines() {
+            let Ok(line) = line else { break };
+            match filter.accept(parse_line(&line)) {
+                Some(NettopLine::Process { pid, name, rx, tx }) => {
+                    current_pid = (rx + tx > 0).then_some(pid);
+                    if rx + tx > 0 {
+                        shared.add_process(pid, &name, Bytes { rx, tx }, Bytes::default());
+                    }
                 }
-            }
-        }
-    }
-    out
-}
-
-#[cfg(windows)]
-fn ensure_npcap() -> Result<(), String> {
-    use windows_sys::Win32::System::LibraryLoader::{LoadLibraryW, SetDllDirectoryW};
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    let dir = format!("{root}\\System32\\Npcap");
-    let wide: Vec<u16> = dir.encode_utf16().chain(std::iter::once(0)).collect();
-    let dll: Vec<u16> = "wpcap.dll".encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        SetDllDirectoryW(wide.as_ptr());
-        if LoadLibraryW(dll.as_ptr()).is_null() {
-            return Err("Npcap n'est pas installé (https://npcap.com). La vue par application est désactivée.".into());
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn ensure_npcap() -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(feature = "capture")]
-fn find_device(iface: &str) -> Option<pcap::Device> {
-    let devs = pcap::Device::list().ok()?;
-    // Sous Windows, le nom pcap est \Device\NPF_{GUID} et netdev donne {GUID}.
-    devs.into_iter()
-        .find(|d| d.name == iface || d.name.ends_with(iface) || d.name.contains(iface))
-}
-
-#[cfg(feature = "capture")]
-pub fn spawn(shared: Arc<CaptureShared>) {
-    std::thread::Builder::new()
-        .name("capture".into())
-        .spawn(move || loop {
-            if let Err(e) = ensure_npcap() {
-                shared.set_status(false, e, None);
-                std::thread::sleep(std::time::Duration::from_secs(60));
-                continue;
-            }
-            let iface = match netdev::get_default_interface() {
-                Ok(i) => i,
-                Err(_) => {
-                    shared.set_status(false, "Aucune interface réseau active", None);
-                    std::thread::sleep(std::time::Duration::from_secs(5));
-                    continue;
+                Some(NettopLine::Socket { proto, local, rx, tx }) if rx + tx > 0 => {
+                    shared.add_protocol(&proto, Bytes { rx, tx });
+                    if let (true, Some(pid)) = (local, current_pid) {
+                        shared.add_local(pid, Bytes { rx, tx });
+                    }
                 }
-            };
-            if let Err(e) = run_capture(&shared, &iface) {
-                shared.set_status(false, e, Some(iface.name.clone()));
-                std::thread::sleep(std::time::Duration::from_secs(10));
+                _ => {}
             }
-        })
-        .expect("thread capture");
-}
-
-fn credit(shared: &CaptureShared, app: &str, delta: Bytes) {
-    let mut m = shared.per_app.lock().unwrap();
-    if let Some(b) = m.get_mut(app) {
-        b.add(delta);
-    } else {
-        m.insert(app.to_string(), delta);
-    }
-}
-
-type Key = (u8, u16);
-type Remote = (std::net::IpAddr, u16);
-
-/// Rapproche chaque paquet du processus propriétaire du socket.
-///
-/// Le nom du processus est résolu dès que le socket apparaît (un processus
-/// bref peut s'être terminé avant le relevé suivant). Les octets d'un port
-/// encore absent de la table sont mis en attente, puis attribués dès que le
-/// socket apparaît ; à défaut, au processus qui parlait récemment au même
-/// serveur distant ; à défaut, à « Système / non identifié ».
-#[cfg(feature = "capture")]
-struct Attributor {
-    sys: sysinfo::System,
-    names: HashMap<u32, String>,
-    sockets: HashMap<Key, (String, std::time::Instant)>,
-    remotes: HashMap<Remote, (String, std::time::Instant)>,
-    limbo: HashMap<Key, (Bytes, std::time::Instant, Remote)>,
-    last_merge: std::time::Instant,
-}
-
-#[cfg(feature = "capture")]
-impl Attributor {
-    const KEEP: std::time::Duration = std::time::Duration::from_secs(30);
-    const LIMBO: std::time::Duration = std::time::Duration::from_secs(3);
-    const MIN_REFRESH: std::time::Duration = std::time::Duration::from_millis(100);
-
-    fn new() -> Self {
-        let mut a = Self {
-            sys: sysinfo::System::new(),
-            names: HashMap::new(),
-            sockets: HashMap::new(),
-            remotes: HashMap::new(),
-            limbo: HashMap::new(),
-            last_merge: std::time::Instant::now(),
-        };
-        a.refresh_table();
-        a
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        Err("nettop s'est arrêté".into())
     }
 
-    fn refresh_table(&mut self) {
-        let t = std::time::Instant::now();
-        let table = socket_table();
-        let missing: Vec<sysinfo::Pid> = table
-            .iter()
-            .filter(|e| !self.names.contains_key(&e.pid))
-            .map(|e| sysinfo::Pid::from_u32(e.pid))
-            .collect();
-        if !missing.is_empty() {
-            self.sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&missing), true);
-            for pid in missing {
-                if let Some(p) = self.sys.process(pid) {
-                    self.names.insert(pid.as_u32(), p.name().to_string_lossy().to_string());
+    /// FR — Lance la lecture de `nettop` et la relance si le programme s'arrête.
+    /// EN — Starts reading `nettop` and restarts it if the program stops.
+    pub fn spawn(shared: Arc<CaptureShared>) {
+        std::thread::Builder::new()
+            .name("capture".into())
+            .spawn(move || loop {
+                if let Err(message) = read_samples(&shared) {
+                    shared.set_status(false, message);
                 }
-            }
-        }
-        for e in table {
-            if let Some(n) = self.names.get(&e.pid) {
-                self.sockets.insert(e.key, (n.clone(), t));
-                if let Some(r) = e.remote {
-                    self.remotes.insert(r, (n.clone(), t));
-                }
-            }
-        }
-        self.sockets.retain(|_, (_, seen)| seen.elapsed() < Self::KEEP);
-        self.remotes.retain(|_, (_, seen)| seen.elapsed() < Self::KEEP);
-        if self.names.len() > 4000 {
-            self.names.clear(); // les PID sont recyclés par le système
-        }
-        self.last_merge = t;
-    }
-
-    /// Relit la table des sockets et attribue les octets en attente.
-    fn merge(&mut self, shared: &CaptureShared) {
-        self.refresh_table();
-        let (sockets, remotes) = (&self.sockets, &self.remotes);
-        self.limbo.retain(|k, (b, since, remote)| {
-            if let Some((name, _)) = sockets.get(k) {
-                credit(shared, name, *b);
-                false
-            } else if since.elapsed() > Self::LIMBO {
-                let app = remotes.get(remote).map(|(n, _)| n.as_str()).unwrap_or(UNKNOWN_APP);
-                credit(shared, app, *b);
-                false
-            } else {
-                true
-            }
-        });
-    }
-
-    fn packet(&mut self, shared: &CaptureShared, key: Key, remote: Remote, delta: Bytes) {
-        if !self.sockets.contains_key(&key) && self.last_merge.elapsed() > Self::MIN_REFRESH {
-            self.merge(shared);
-        }
-        match self.sockets.get(&key) {
-            Some((name, _)) => {
-                credit(shared, name, delta);
-                self.remotes.insert(remote, (name.clone(), std::time::Instant::now()));
-            }
-            None => self
-                .limbo
-                .entry(key)
-                .or_insert((Bytes::default(), std::time::Instant::now(), remote))
-                .0
-                .add(delta),
-        }
+                std::thread::sleep(Duration::from_secs(5));
+            })
+            .expect("thread capture");
     }
 }
 
-#[cfg(feature = "capture")]
-fn run_capture(shared: &CaptureShared, iface: &netdev::Interface) -> Result<(), String> {
-    use std::collections::HashSet;
-    use std::net::IpAddr;
-    use std::time::{Duration, Instant};
-
-    let dev = find_device(&iface.name)
-        .ok_or_else(|| format!("Interface {} introuvable pour la capture", iface.name))?;
-    let mut cap = pcap::Capture::from_device(dev)
-        .map_err(|e| e.to_string())?
-        .promisc(false)
-        .snaplen(128)
-        .buffer_size(16 * 1024 * 1024)
-        .timeout(500)
-        .immediate_mode(true)
-        .open()
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.to_lowercase().contains("permission") || msg.contains("Operation not permitted") {
-                "Droits insuffisants pour capturer les paquets. Lancez LanPulse en administrateur \
-                 (ou voir le README pour accorder la capacité de capture)."
-                    .to_string()
-            } else {
-                format!("Capture impossible : {msg}")
-            }
-        })?;
-    let linktype = cap.get_datalink().0;
-
-    let local: HashSet<IpAddr> = iface
-        .ipv4
-        .iter()
-        .map(|n| IpAddr::V4(n.addr()))
-        .chain(iface.ipv6.iter().map(|n| IpAddr::V6(n.addr())))
-        .collect();
-
-    shared.set_status(true, "Capture active", Some(iface.name.clone()));
-
-    let mut attr = Attributor::new();
-    let mut last_iface_check = Instant::now();
-
-    loop {
-        if attr.last_merge.elapsed() > Duration::from_secs(2) {
-            attr.merge(shared);
-        }
-        if last_iface_check.elapsed() > Duration::from_secs(5) {
-            last_iface_check = Instant::now();
-            if let Ok(st) = cap.stats() {
-                let msg = if st.dropped > 0 {
-                    format!("Capture active ({} paquets non analysés, trafic très élevé)", st.dropped)
-                } else {
-                    "Capture active".to_string()
-                };
-                shared.set_status(true, msg, Some(iface.name.clone()));
-            }
-            match netdev::get_default_interface() {
-                Ok(i) if i.name == iface.name && i.ipv4 == iface.ipv4 => {}
-                _ => return Ok(()), // changement de réseau : on relance la capture
-            }
-        }
-        let pkt = match cap.next_packet() {
-            Ok(p) => p,
-            Err(pcap::Error::TimeoutExpired) => continue,
-            Err(e) => return Err(format!("Capture interrompue : {e}")),
-        };
-        let len = pkt.header.len as u64;
-        let Some(ip) = strip_link(linktype, pkt.data) else { continue };
-        let Some(d) = decode_ip(ip) else { continue };
-
-        let (outgoing, lport) = if local.contains(&d.src) {
-            (true, d.sport)
-        } else {
-            (false, d.dport)
-        };
-        let delta = if outgoing { Bytes { rx: 0, tx: len } } else { Bytes { rx: len, tx: 0 } };
-        if d.proto == 6 || d.proto == 17 {
-            let remote = if outgoing { (d.dst, d.dport) } else { (d.src, d.sport) };
-            attr.packet(shared, (d.proto, lport), remote, delta);
-        } else {
-            credit(shared, UNKNOWN_APP, delta);
-        }
-        shared
-            .per_proto
-            .lock()
-            .unwrap()
-            .entry(proto_name(d.proto).to_string())
-            .or_default()
-            .add(delta);
-    }
+/// FR — Démarre la mesure locale (macOS).
+/// EN — Starts local measuring (macOS).
+#[cfg(target_os = "macos")]
+pub fn spawn(shared: std::sync::Arc<CaptureShared>) {
+    nettop_source::spawn(shared);
 }
 
-#[cfg(not(feature = "capture"))]
-pub fn spawn(shared: Arc<CaptureShared>) {
-    shared.set_status(false, "Compilé sans la capture de paquets", None);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decode_ipv4_tcp() {
-        // En-tête Ethernet + IPv4 + TCP minimal
-        let mut f = vec![0u8; 14];
-        f[12] = 0x08;
-        f[13] = 0x00;
-        let mut ip = vec![0u8; 20];
-        ip[0] = 0x45;
-        ip[9] = 6;
-        ip[12..16].copy_from_slice(&[192, 168, 1, 10]);
-        ip[16..20].copy_from_slice(&[8, 8, 8, 8]);
-        f.extend(ip);
-        f.extend([0x1F, 0x90, 0x01, 0xBB]); // 8080 -> 443
-        let l3 = strip_link(1, &f).unwrap();
-        let d = decode_ip(l3).unwrap();
-        assert_eq!(d.proto, 6);
-        assert_eq!(d.sport, 8080);
-        assert_eq!(d.dport, 443);
-        assert_eq!(d.src.to_string(), "192.168.1.10");
-    }
-
-    #[test]
-    fn decode_ipv6_udp() {
-        let mut ip = vec![0u8; 40];
-        ip[0] = 0x60;
-        ip[6] = 17;
-        ip[23] = 1;
-        ip[39] = 2;
-        ip.extend([0x00, 0x35, 0xC0, 0x00]);
-        let d = decode_ip(&ip).unwrap();
-        assert_eq!(d.proto, 17);
-        assert_eq!(d.sport, 53);
-        assert_eq!(proto_name(d.proto), "UDP");
-    }
+/// FR — Rien à démarrer : l'agent système fournit les mesures.
+/// EN — Nothing to start: the system agent provides the measurements.
+#[cfg(not(target_os = "macos"))]
+pub fn spawn(shared: std::sync::Arc<CaptureShared>) {
+    shared.set_status(false, "Service LanPulse inactif");
 }

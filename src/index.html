@@ -15,11 +15,20 @@
     <nav>
       <button data-view="live" class="active">Temps réel</button>
       <button data-view="apps">Applications</button>
+      <button data-view="processes">Processus</button>
+      <button data-view="limits">Limites</button>
       <button data-view="networks">Réseaux</button>
       <button data-view="peers">Machines <span id="nav-peers" class="pill hidden"></span></button>
       <button data-view="persons">Personnes</button>
       <button data-view="settings">Réglages</button>
     </nav>
+    <div class="share-toggle">
+      <button id="sharing-switch" class="switch" type="button" role="switch" aria-checked="true" aria-labelledby="sharing-label" aria-describedby="sharing-state"><span></span></button>
+      <div class="share-text">
+        <div id="sharing-label">Partage sur le réseau</div>
+        <div id="sharing-state" class="small">Les autres machines vous voient</div>
+      </div>
+    </div>
     <div class="side-foot">
       <div class="dot-line"><span id="foot-dot" class="dot"></span><span id="foot-net">Détection…</span></div>
       <div id="foot-device" class="muted small"></div>
@@ -27,6 +36,9 @@
   </aside>
 
   <main>
+    <!-- Alerte : logiciel qui échange surtout avec le réseau local -->
+    <div id="local-notice" class="local-notice hidden" role="region" aria-label="Transfert sur le réseau local"></div>
+
     <!-- TEMPS RÉEL -->
     <section id="view-live" class="view active">
       <header class="page-head">
@@ -52,6 +64,7 @@
       </div>
 
       <div class="grid4" id="totals"></div>
+      <p id="excluded-note" class="muted small hidden"></p>
 
       <div class="grid2">
         <div class="card">
@@ -78,7 +91,80 @@
           </div>
         </div>
       </header>
+      <div class="grid2">
+        <div class="card">
+          <div class="card-head"><h2>Répartition sur la période</h2></div>
+          <div id="apps-donut"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Par application, 14 derniers jours</h2></div>
+          <div id="apps-daily"></div>
+        </div>
+      </div>
       <div class="card"><div id="apps-table" class="rows big"></div></div>
+    </section>
+
+    <!-- PROCESSUS -->
+    <section id="view-processes" class="view">
+      <header class="page-head">
+        <div><p class="eyebrow">Une application et tout ce qu'elle a lancé</p><h1>Processus</h1>
+          <p class="muted small" id="processes-sub"></p></div>
+        <div class="controls">
+          <input id="process-search" type="search" placeholder="Rechercher un processus" aria-label="Rechercher un processus" />
+          <div class="seg" id="process-scope">
+            <button data-v="active" class="on">Avec trafic</button><button data-v="all">Tous</button>
+          </div>
+        </div>
+      </header>
+      <div class="grid3" id="process-tiles"></div>
+      <div class="card">
+        <div class="card-head"><h2>Consommation en direct</h2>
+          <div class="legend"><span class="sw rx"></span>Réception <span class="sw tx"></span>Envoi</div></div>
+        <div id="process-table"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Processus les plus consommateurs</h2>
+          <div class="seg" id="process-period">
+            <button data-v="day" class="on">Jour</button><button data-v="week">Semaine</button><button data-v="month">Mois</button>
+          </div></div>
+        <div id="process-usage" class="rows"></div>
+      </div>
+    </section>
+
+    <!-- LIMITES -->
+    <section id="view-limits" class="view">
+      <header class="page-head">
+        <div><p class="eyebrow">Débit et forfait, processus enfants compris</p><h1>Limites par application</h1></div>
+      </header>
+      <div id="limits-banner" class="banner hidden"></div>
+      <form id="limit-form" class="card limit-form">
+        <div class="card-head"><h2 id="limit-form-title">Nouvelle limite</h2></div>
+        <div class="limit-grid">
+          <div class="field">Application
+            <lp-creatable-select id="limit-app" placeholder="Choisir une application" new-placeholder="Nom d'une autre application"></lp-creatable-select>
+          </div>
+          <label class="field">Débit maximal en réception
+            <span class="qty"><input name="down_qty" type="number" min="0" step="any" placeholder="aucun" /><select name="down_unit" aria-label="Unité"><option value="1">o/s</option><option value="1024" selected>Ko/s</option><option value="1048576">Mo/s</option><option value="1073741824">Go/s</option></select></span>
+          </label>
+          <label class="field">Débit maximal en envoi
+            <span class="qty"><input name="up_qty" type="number" min="0" step="any" placeholder="aucun" /><select name="up_unit" aria-label="Unité"><option value="1">o/s</option><option value="1024" selected>Ko/s</option><option value="1048576">Mo/s</option><option value="1073741824">Go/s</option></select></span>
+          </label>
+          <label class="field">Forfait par jour
+            <span class="qty"><input name="day_qty" type="number" min="0" step="any" placeholder="aucun" /><select name="day_unit" aria-label="Unité"><option value="1">o</option><option value="1024">Ko</option><option value="1048576" selected>Mo</option><option value="1073741824">Go</option></select></span>
+          </label>
+          <label class="field">Forfait par mois
+            <span class="qty"><input name="month_qty" type="number" min="0" step="any" placeholder="aucun" /><select name="month_unit" aria-label="Unité"><option value="1">o</option><option value="1024">Ko</option><option value="1048576">Mo</option><option value="1073741824" selected>Go</option></select></span>
+          </label>
+        </div>
+        <div class="form-foot">
+          <p class="muted small">À 100 % d'un forfait, l'application et ses processus sont coupés du réseau jusqu'à la période suivante. Alertes à 80 % et 100 %.</p>
+          <div class="form-actions">
+            <button type="button" class="ghost hidden" id="limit-cancel">Annuler</button>
+            <button class="primary" type="submit" id="limit-save">Enregistrer</button>
+          </div>
+        </div>
+      </form>
+      <div id="limits-list" class="cards wide"></div>
     </section>
 
     <!-- RÉSEAUX -->
@@ -94,6 +180,10 @@
           <canvas id="hist-chart"></canvas>
         </div>
       </div>
+      <div class="card">
+        <div class="card-head"><h2 id="heat-title">Heures de consommation, 4 dernières semaines</h2></div>
+        <div id="network-heatmap"></div>
+      </div>
     </section>
 
     <!-- MACHINES -->
@@ -105,6 +195,12 @@
           <button data-v="session" class="on">Dernière connexion</button><button data-v="day">Jour</button><button data-v="week">Semaine</button><button data-v="month">Mois</button>
         </div>
       </header>
+      <div id="sharing-banner" class="banner hidden">Partage désactivé : les autres machines ne voient plus celle-ci et l'ont retirée de leur liste. <a data-enable-sharing>Réactiver le partage</a></div>
+      <div class="card">
+        <div class="card-head"><h2>Comparaison des machines</h2>
+          <div class="legend"><span class="sw rx"></span>Réception <span class="sw tx"></span>Envoi</div></div>
+        <div id="peers-compare" class="rows"></div>
+      </div>
       <div id="peers-grid" class="cards"></div>
       <details class="card other" id="peers-other-wrap">
         <summary>Machines vues sur d'autres réseaux</summary>
@@ -125,6 +221,10 @@
         <input id="person-name" placeholder="Nom de la personne (ex. Yvan)" maxlength="60" />
         <button class="primary" type="submit">Ajouter</button>
       </form>
+      <div class="card">
+        <div class="card-head"><h2>Répartition entre les personnes</h2></div>
+        <div id="persons-donut"></div>
+      </div>
       <div id="persons-list" class="cards"></div>
       <div class="card">
         <div class="card-head"><h2>Appareils non regroupés</h2></div>
@@ -142,23 +242,52 @@
         <p class="muted small">Identifiant de l'appareil : <code id="device-id"></code></p>
       </div>
       <div class="card">
-        <div class="card-head"><h2>Capture par application</h2></div>
-        <p id="capture-detail"></p>
-        <div class="help">
-          <p><b>Windows</b> : installer <a href="https://npcap.com" target="_blank">Npcap</a>, puis lancer LanPulse en administrateur.</p>
-          <p><b>macOS</b> : lancer avec <code>sudo</code>, ou installer « ChmodBPF » (fourni avec Wireshark) pour autoriser la capture sans sudo.</p>
-          <p><b>Linux</b> : <code>sudo setcap cap_net_raw,cap_net_admin=eip /usr/bin/lanpulse</code> puis relancer.</p>
-          <p class="muted small">Sans capture, LanPulse mesure quand même le débit total de la machine, l'historique, les réseaux et le partage entre machines.</p>
+        <div class="card-head"><h2>Fonctionnement en arrière-plan</h2></div>
+        <div class="setting-row">
+          <div>
+            <div id="autostart-label">Lancer LanPulse à l'ouverture de session</div>
+            <p class="muted small" id="autostart-state">Vérification…</p>
+          </div>
+          <button id="autostart-switch" class="switch" type="button" role="switch" aria-checked="false" aria-labelledby="autostart-label" aria-describedby="autostart-state"><span></span></button>
         </div>
+        <p class="small" id="background-detail">La mesure tourne dans l'icône de la barre. Fermer cette fenêtre ne l'arrête pas : seul « Arrêter LanPulse », dans le menu de l'icône, l'interrompt jusqu'au prochain démarrage.</p>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Mesure par application</h2></div>
+        <p id="capture-detail"></p>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Service système</h2></div>
+        <p id="agent-detail"></p>
+        <p class="muted small">Ce service est intégré à LanPulse, sans rien d'autre à installer. Il applique les limites et, sur Windows et Linux, mesure le trafic par processus. Le système demande une autorisation administrateur une seule fois.</p>
+        <button class="primary" id="install-agent" type="button">Activer le service</button>
       </div>
       <div class="card">
         <div class="card-head"><h2>Partage sur le réseau local</h2></div>
         <p class="small">LanPulse diffuse toutes les 5 secondes, sur le port UDP <code>47321</code>, le nom de cette machine, son système, le réseau et ses totaux de consommation. Aucun contenu de navigation, aucune application ni adresse visitée n'est partagé.</p>
+        <p class="muted small">Le bouton « Partage sur le réseau » de la barre latérale arrête ces annonces à tout moment. Les autres machines retirent alors celle-ci de leur liste. Elle continue de voir celles qui partagent.</p>
+      </div>
+      <div class="card danger-card">
+        <div class="card-head"><h2>Désinstaller LanPulse</h2></div>
+        <p class="small">Le nettoyeur retire le service système, les limites et règles réseau, l'application, l'historique et les caches. Cette action est définitive.</p>
+        <button class="danger" id="uninstall-all" type="button">Tout désinstaller</button>
       </div>
     </section>
   </main>
 
   <div id="toast" class="toast hidden"></div>
+  <!-- Confirmation et saisie : confirm() et prompt() ne s'affichent pas dans la fenêtre de l'application -->
+  <dialog id="ask-dialog" class="ask-dialog" aria-labelledby="ask-title" aria-describedby="ask-message">
+    <h2 id="ask-title"></h2>
+    <p id="ask-message" class="small"></p>
+    <label id="ask-field" class="field hidden"><span id="ask-label"></span><input id="ask-input" maxlength="64" autocomplete="off" /></label>
+    <div class="form-actions">
+      <button type="button" class="ghost" id="ask-cancel">Annuler</button>
+      <button type="button" class="primary" id="ask-ok">Confirmer</button>
+    </div>
+  </dialog>
+  <script src="creatable-select.js"></script>
+  <script src="charts.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

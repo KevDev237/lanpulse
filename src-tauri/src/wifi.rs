@@ -1,17 +1,27 @@
 //! Détection du réseau courant : interface par défaut, passerelle, SSID Wi-Fi.
 //!
-//! L'identifiant du réseau est construit à partir de l'adresse MAC de la
-//! passerelle : deux machines connectées au même routeur obtiennent le même
-//! identifiant, même si le SSID n'est pas lisible (macOS sans autorisation de
-//! localisation, réseau filaire, etc.).
+//! FR — Un réseau se reconnaît à plusieurs indices, ses alias : son nom Wi-Fi, l'adresse MAC
+//!      de sa passerelle, et pour un partage de connexion par USB le nom du téléphone. La base
+//!      rattache ces alias à un seul réseau (`Db::resolve_network`) : un téléphone qui change
+//!      d'adresse MAC à chaque partage reste le même réseau. Les autres machines reçoivent
+//!      `link_id`, construit comme avant à partir de la passerelle.
+//! EN — A network is recognised by several clues, its aliases: its Wi-Fi name, the MAC address
+//!      of its gateway, and for USB tethering the phone name. The database maps these aliases
+//!      to a single network (`Db::resolve_network`): a phone that changes its MAC address at
+//!      each tethering stays the same network. Other machines receive `link_id`, built as
+//!      before from the gateway.
 
 use serde::Serialize;
 use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct NetworkInfo {
-    /// Identifiant stable partagé par toutes les machines du même réseau.
+    /// FR — Identifiant du réseau dans la base, fixé par `Db::resolve_network`.
+    /// EN — Network identifier in the database, set by `Db::resolve_network`.
     pub id: String,
+    /// FR — Identifiant annoncé aux autres machines : le même pour toutes celles du réseau.
+    /// EN — Identifier announced to the other machines: the same for all of them on the network.
+    pub link_id: String,
     /// Nom lisible (SSID si disponible).
     pub name: String,
     pub ssid: Option<String>,
@@ -21,6 +31,57 @@ pub struct NetworkInfo {
     pub broadcast_ipv4: Option<String>,
     pub gateway_ip: Option<String>,
     pub gateway_mac: Option<String>,
+    /// FR — Nom de l'appareil qui partage sa connexion par USB, quand il est reconnu.
+    /// EN — Name of the device sharing its connection over USB, when recognised.
+    #[serde(skip)]
+    pub tether_name: Option<String>,
+}
+
+impl NetworkInfo {
+    /// FR — Indices qui désignent ce réseau, du plus sûr au moins sûr.
+    /// EN — Clues designating this network, from the most to the least reliable.
+    pub fn aliases(&self) -> Vec<String> {
+        let mut aliases = Vec::new();
+        if let Some(ssid) = &self.ssid {
+            aliases.push(format!("ssid-{ssid}"));
+        }
+        if let Some(mac) = &self.gateway_mac {
+            aliases.push(format!("gw-{}", mac.replace(':', "")));
+        }
+        if let Some(name) = &self.tether_name {
+            aliases.push(format!("tether-{name}"));
+        }
+        if !aliases.contains(&self.link_id) {
+            aliases.push(self.link_id.clone());
+        }
+        aliases
+    }
+}
+
+/// FR — Vrai pour une adresse MAC choisie par l'appareil (bit « administré localement ») :
+///      les téléphones en tirent une nouvelle à chaque partage de connexion.
+/// EN — True for a MAC address chosen by the device ("locally administered" bit): phones
+///      draw a new one at each tethering.
+fn is_random_mac(mac: &netdev::MacAddr) -> bool {
+    mac.octets()[0] & 0x02 != 0
+}
+
+/// FR — Nom d'un téléphone qui partage sa connexion par USB : l'interface a une adresse tirée
+///      au hasard, la passerelle aussi (ou pas encore connue), et le système nomme l'interface
+///      d'après l'appareil (« Pixel 7 Pro », « iPhone »). Les adaptateurs génériques sont ignorés.
+/// EN — Name of a phone sharing its connection over USB: the interface has a random address,
+///      so does the gateway (or it is not known yet), and the system names the interface after
+///      the device ("Pixel 7 Pro", "iPhone"). Generic adapters are ignored.
+fn tether_name(iface: &netdev::Interface, kind: &str) -> Option<String> {
+    let gateway_mac = iface.gateway.as_ref().map(|gateway| gateway.mac_addr)?;
+    let gateway_random = gateway_mac == netdev::MacAddr::zero() || is_random_mac(&gateway_mac);
+    if kind == "wifi" || !gateway_random || !iface.mac_addr.is_some_and(|mac| is_random_mac(&mac)) {
+        return None;
+    }
+    let name = iface.friendly_name.as_deref()?.trim();
+    let generic = ["ethernet", "lan", "thunderbolt", "usb 10/100", "adapter", "bridge"];
+    let lower = name.to_lowercase();
+    (!name.is_empty() && name != iface.name && !generic.iter().any(|word| lower.contains(word))).then(|| name.to_string())
 }
 
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
@@ -127,7 +188,8 @@ pub fn detect() -> Option<NetworkInfo> {
         None => (None, None),
     };
 
-    let id = if let Some(m) = &gateway_mac {
+    let tether_name = tether_name(&iface, &kind);
+    let link_id = if let Some(m) = &gateway_mac {
         format!("gw-{}", m.replace(':', ""))
     } else if let Some(s) = &ssid {
         format!("ssid-{s}")
@@ -141,6 +203,7 @@ pub fn detect() -> Option<NetworkInfo> {
 
     let name = match (&ssid, kind.as_str()) {
         (Some(s), _) => s.clone(),
+        (None, _) if tether_name.is_some() => tether_name.clone().unwrap_or_default(),
         (None, "ethernet") => format!(
             "Réseau filaire ({})",
             gateway_ip.clone().unwrap_or_else(|| iface.name.clone())
@@ -152,7 +215,8 @@ pub fn detect() -> Option<NetworkInfo> {
     };
 
     Some(NetworkInfo {
-        id,
+        id: link_id.clone(),
+        link_id,
         name,
         ssid,
         kind,
@@ -161,5 +225,15 @@ pub fn detect() -> Option<NetworkInfo> {
         broadcast_ipv4,
         gateway_ip,
         gateway_mac,
+        tether_name,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore = "dépend du réseau de la machine"]
+    fn report_current_network() {
+        println!("{:?}", super::detect());
+    }
 }

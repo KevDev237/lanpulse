@@ -1,0 +1,23 @@
+#!/bin/sh
+# FR — Installe le service LanPulse pour l'utilisateur connecté, puis démarre LanPulse en
+#      arrière-plan dans sa session : la mesure commence sans attendre la prochaine ouverture
+#      de session. L'installation réussit même si une étape échoue.
+#      $2 est le dossier d'installation transmis par l'installateur macOS.
+# EN — Installs the LanPulse service for the logged-in user, then starts LanPulse in the
+#      background in their session: measuring starts without waiting for the next login.
+#      The installation succeeds even if a step fails.
+#      $2 is the installation folder handed over by the macOS installer.
+INSTALL_DIR="${2:-/Applications}"
+APP_PATH="${INSTALL_DIR%/}/LanPulse.app"
+OWNER_UID="$(/usr/bin/stat -f %u /dev/console)"
+"$APP_PATH/Contents/MacOS/lanpulse-agent" install --owner-uid "$OWNER_UID" --app-path "$APP_PATH" || true
+
+# Personne n'est connecté (installation à distance) : LanPulse démarrera à la prochaine session.
+if [ "$OWNER_UID" != "0" ]; then
+  # Mise à jour : l'ancienne version encore ouverte est arrêtée, la table temporaire protège ses mesures.
+  if /usr/bin/pkill -TERM -U "$OWNER_UID" -x lanpulse; then
+    sleep 2
+  fi
+  /bin/launchctl asuser "$OWNER_UID" /usr/bin/sudo -u "#$OWNER_UID" /usr/bin/open -g "$APP_PATH" --args --background || true
+fi
+exit 0
