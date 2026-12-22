@@ -144,7 +144,8 @@ mod source {
 mod source {
     use lanpulse_core::process_tree::ProcessInfo;
     use std::collections::HashMap;
-    
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
     #[derive(Default)]
     pub struct Source {
         system: System,
