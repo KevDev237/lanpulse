@@ -4,13 +4,16 @@
   "version": "0.1.0",
   "identifier": "cm.lanpulse.app",
   "build": {
-    "frontendDist": "../src"
+    "frontendDist": "../src",
+    "beforeBuildCommand": "npm run build:agent",
+    "beforeDevCommand": "npm run build:agent"
   },
   "app": {
     "withGlobalTauri": true,
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "LanPulse",
         "width": 1180,
         "height": 760,
@@ -37,8 +40,24 @@
     ],
     "linux": {
       "deb": {
-        "depends": ["libpcap0.8"]
+        "depends": [
+          "nftables"
+        ],
+        "postInstallScript": "../installers/linux/post-install.sh",
+        "preRemoveScript": "../installers/linux/pre-remove.sh",
+        "postRemoveScript": "../installers/linux/post-remove.sh"
+      },
+      "rpm": {
+        "depends": [
+          "nftables"
+        ],
+        "postInstallScript": "../installers/linux/post-install.sh",
+        "preRemoveScript": "../installers/linux/pre-remove.sh",
+        "postRemoveScript": "../installers/linux/post-remove.sh"
       }
-    }
+    },
+    "externalBin": [
+      "binaries/lanpulse-agent"
+    ]
   }
 }

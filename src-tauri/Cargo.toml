@@ -5,18 +5,15 @@ description = "LanPulse - suivi de la consommation réseau partagé sur le rése
 authors = ["NGOUANA FAUMETE Etienne Yvan"]
 edition = "2021"
 
+[workspace]
+members = [".", "crates/core", "crates/agent"]
+
 [lib]
 name = "lanpulse_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
-
-[features]
-default = ["capture"]
-# Capture des paquets (couches 3 et 4) pour le débit par application.
-# Nécessite libpcap (Linux/macOS) ou Npcap (Windows).
-capture = ["dep:pcap", "dep:netstat2"]
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
@@ -31,11 +28,14 @@ chrono = "0.4"
 uuid = { version = "1", features = ["v4"] }
 gethostname = "1"
 socket2 = { version = "0.6", features = ["all"] }
-pcap = { version = "2", optional = true }
-netstat2 = { version = "0.11", optional = true }
+netstat2 = "0.11"
+lanpulse-core = { path = "crates/core" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.60", features = ["Win32_System_LibraryLoader", "Win32_Foundation"] }
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_System_Threading"] }
 
 [profile.release]
 codegen-units = 1

@@ -1,0 +1,18 @@
+{
+  "bundle": {
+    "targets": [
+      "nsis"
+    ],
+    "resources": {
+      "binaries/windivert/WinDivert.dll": "WinDivert.dll",
+      "binaries/windivert/WinDivert64.sys": "WinDivert64.sys",
+      "binaries/windivert/WinDivert-LICENSE.txt": "WinDivert-LICENSE.txt"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "installerHooks": "../installers/windows/hooks.nsh"
+      }
+    }
+  }
+}
