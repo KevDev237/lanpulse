@@ -11,6 +11,11 @@ use crate::state::Snapshot;
 pub struct TrayItems {
     pub rate: MenuItem<Wry>,
     pub network: MenuItem<Wry>,
+    /// FR — Derniers textes affichés : un texte inchangé n'est pas renvoyé au système, qui
+    ///      redessinerait la barre de menus pour rien.
+    /// EN — Last displayed texts: an unchanged text is not sent again to the system, which
+    ///      would redraw the menu bar for nothing.
+    pub shown: std::sync::Mutex<(String, String)>,
 }
 
 pub fn human_rate(bps: f64) -> String {
@@ -108,26 +113,29 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let builder = builder.icon_as_template(true);
     builder.build(app)?;
 
-    app.manage(TrayItems { rate, network });
+    app.manage(TrayItems { rate, network, shown: Default::default() });
     Ok(())
 }
 
 pub fn update(app: &AppHandle, s: &Snapshot) {
     let down = human_rate(s.rate_rx);
     let up = human_rate(s.rate_tx);
-    if let Some(items) = app.try_state::<TrayItems>() {
-        let _ = items.rate.set_text(format!("↓ {down}   ↑ {up}"));
-        let net = match &s.network {
-            Some(n) => format!(
-                "{} · {} pair{} en ligne",
-                n.name,
-                s.peers_online,
-                if s.peers_online > 1 { "s" } else { "" }
-            ),
-            None => "Hors ligne".to_string(),
-        };
-        let _ = items.network.set_text(net);
+    let Some(items) = app.try_state::<TrayItems>() else { return };
+    let rates = format!("↓ {down}   ↑ {up}");
+    let net = match &s.network {
+        Some(n) => format!("{} · {} pair{} en ligne", n.name, s.peers_online, if s.peers_online > 1 { "s" } else { "" }),
+        None => "Hors ligne".to_string(),
+    };
+    let mut shown = items.shown.lock().unwrap();
+    if shown.1 != net {
+        let _ = items.network.set_text(&net);
+        shown.1 = net;
     }
+    if shown.0 == rates {
+        return;
+    }
+    let _ = items.rate.set_text(&rates);
+    shown.0 = rates;
     if let Some(tray) = app.tray_by_id("main") {
         let _ = tray.set_tooltip(Some(format!("LanPulse\n↓ {down}  ↑ {up}")));
         // Le débit est affiché directement dans la barre de menus macOS.

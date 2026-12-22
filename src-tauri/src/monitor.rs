@@ -25,11 +25,32 @@ const SAMPLE_PERIOD: Duration = Duration::from_millis(500);
 const TICKS_PER_SECOND: u64 = 2;
 const PROCESS_REFRESH_TICKS: u64 = 2 * TICKS_PER_SECOND;
 const NETWORK_CHECK_TICKS: u64 = 5 * TICKS_PER_SECOND;
+/// FR — Contrôle complet du réseau même sans changement d'adresse (Wi-Fi changé sur un même
+///      sous-réseau, par exemple).
+/// EN — Full network check even without any address change (Wi-Fi switched on a same
+///      subnet, for instance).
+const NETWORK_FULL_CHECK: Duration = Duration::from_secs(60);
 const ANNOUNCE_TICKS: u64 = 5 * TICKS_PER_SECOND;
 const COMPACTION_TICKS: u64 = 10 * TICKS_PER_SECOND;
 /// FR — Un processus terminé reste listé ce temps après sa dernière activité.
 /// EN — A finished process stays listed this long after its last activity.
 const FINISHED_PROCESS_KEEP_SECS: i64 = 300;
+
+/// FR — Empreinte des adresses IPv4 des interfaces, lue sans coût supplémentaire dans les
+///      compteurs déjà rafraîchis. Le contrôle complet du réseau lance `ipconfig` et parcourt
+///      les interfaces du système : il n'est refait que si cette empreinte change.
+/// EN — Fingerprint of the IPv4 addresses of interfaces, read at no extra cost from the
+///      already refreshed counters. The full network check runs `ipconfig` and walks the system
+///      interfaces: it is only redone when this fingerprint changes.
+fn address_fingerprint(nets: &Networks) -> Vec<(String, std::net::IpAddr)> {
+    let mut addresses: Vec<(String, std::net::IpAddr)> = nets
+        .iter()
+        .flat_map(|(name, data)| data.ip_networks().iter().map(move |network| (name.clone(), network.addr)))
+        .filter(|(_, addr)| addr.is_ipv4() && !addr.is_loopback())
+        .collect();
+    addresses.sort();
+    addresses
+}
 
 fn smooth(map: &mut HashMap<String, (f64, f64)>, sample: &HashMap<String, Bytes>, dt: f64) {
     for v in map.values_mut() {
@@ -404,6 +425,9 @@ pub fn spawn(app: AppHandle, state: Arc<AppState>) {
             state.discovery.lock().unwrap().restart(now());
             nets.refresh(true);
             let mut previous_tick = Instant::now();
+            let mut known_addresses = address_fingerprint(&nets);
+            let mut full_check_at = Instant::now();
+            let mut woke_up = false;
 
             loop {
                 std::thread::sleep(SAMPLE_PERIOD);
@@ -411,10 +435,21 @@ pub fn spawn(app: AppHandle, state: Arc<AppState>) {
                 // Sortie de veille : les autres machines ont pu partir ou arriver entre-temps.
                 if previous_tick.elapsed() > Duration::from_secs(30) {
                     state.discovery.lock().unwrap().restart(now());
+                    woke_up = true;
                 }
                 previous_tick = Instant::now();
 
-                if tick % NETWORK_CHECK_TICKS == 0 && update_network(&state) {
+                let check_network = tick % NETWORK_CHECK_TICKS == 0 && {
+                    let addresses = address_fingerprint(&nets);
+                    let changed = addresses != known_addresses;
+                    known_addresses = addresses;
+                    changed || woke_up || full_check_at.elapsed() >= NETWORK_FULL_CHECK
+                };
+                if check_network {
+                    full_check_at = Instant::now();
+                    woke_up = false;
+                }
+                if check_network && update_network(&state) {
                     state.discovery.lock().unwrap().restart(now());
                     state.capture.refresh_interface();
                     nets.refresh(true);

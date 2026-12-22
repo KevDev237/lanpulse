@@ -92,8 +92,9 @@ pub fn enforce(app: &AppHandle, state: &AppState) {
             }
         }
     }
-    let ports = ports_by_pid();
     let covered_ports = state.agent.status.lock().unwrap().covered_ports.clone();
+    // L'agent actuel cherche lui-même les ports : les relire ici ne servirait qu'à un ancien agent.
+    let ports = if covered_ports.is_some() { HashMap::new() } else { ports_by_pid() };
     let day = today();
 
     let mut rules = Vec::with_capacity(active.len());
